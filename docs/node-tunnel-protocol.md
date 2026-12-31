@@ -1107,24 +1107,28 @@ The sender verifies the source and commits once per tree batch.
 #### Adaptive block reuse
 
 `okou-tree/1` negotiates block reuse with the `Okou-Reuse: sha256` HTTP upgrade
-header. Reuse applies only when the receiver has random-access basis storage,
-the destination is a writable, readable regular file, both source and basis are
-at least 4 KiB, and the raw basis signature is strictly smaller than one
+header. The receiver needs random access to a writable, readable regular
+destination file. For a source below 4 KiB, reuse requires an equal-size
+basis and uses a whole-file SHA-256 digest. For a larger source, the basis
+must be at least 4 KiB and its raw block signature strictly smaller than one
 quarter of the offered source size. Sequential-only receivers never advertise
 `Okou-Reuse` and never scan existing destination files.
 
 Derive a deterministic power-of-two block size from the basis length: start at
 1 KiB, double toward `isqrt(basis_size)` up to 128 KiB, and double further up
-to 4 MiB if needed so every basis has at most 65,536 blocks. A file signature
-encodes `[basis_size: u64][block_size: u32][block_count: u32]` (big-endian)
-followed by `block_count` entries of `[weak: u32][strong: 8 bytes]`, where
-`weak` is a 32-bit Adler-like rolling checksum and `strong` is the 64-bit
-XXH64 (seed 0, big-endian) block digest (reconstructed files and unchanged
-whole-file matches are still verified with a full 32-byte SHA-256 digest).
-The final block may be shorter than `block_size`. If opening
-the verified basis fails with permission denied, the receiver sends an empty
-zero-block signature (`basis_size = 0, block_size = 0, block_count = 0`) so
-the sender falls back to literal ops.
+to 4 MiB if needed so every basis has at most 65,536 blocks. Each signature
+starts with a one-byte tag. Integers are big-endian.
+
+- `0x00` has no body. Opening the verified basis failed with permission
+  denied, so the sender sends literal data.
+- `0x01` carries `[basis_size: u16][SHA-256: 32 bytes]` for a small file.
+- `0x02` and `0x03` carry
+  `[basis_size: u64][block_size: u32][block_count: u32]`. Equal sizes use
+  `0x03` and include the 32-byte whole-file SHA-256 immediately after this
+  header. Different sizes use `0x02`. Both end with `block_count` entries
+  of `[weak: u32][strong: 8 bytes]`. The weak checksum is Adler-like and
+  the strong digest is XXH64 (seed 0, big-endian). The last block may be
+  shorter than `block_size`.
 
 Before each delta payload, the receiver sends one length-prefixed signature
 frame using the tunnel's `[frame_len: u32][body]` framing: a signature body is
@@ -1133,8 +1137,8 @@ frame using the tunnel's `[frame_len: u32][body]` framing: a signature body is
 sends the standard JSON failure receipt (`{"failed":{"code":"…","message":"…"}}`,
 first byte `{`) and an aborted reuse prefetch sends `"committed"` (first byte
 `"`). Closing the stream during signature computation cancels the scan.
-The sender rejects any non-empty signature whose `basis_size` violates the
-4 KiB or one-quarter cost gate.
+The sender checks each signature against the offered file size and the
+eligibility rules above.
 
 Delta instructions use two opcodes:
 
@@ -1148,10 +1152,14 @@ Zstd-compressed when smaller), terminated by `raw_len == 0` and a 32-byte
 end-to-end SHA-256 digest of the complete target file. For packed batches up to
 8 MiB that include at least one reuse file, the receiver sends the concatenated
 signatures for all reuse files in batch order. Each of up to four workers
-opens at most one basis file at a time. The sender sends one packed frame
+opens at most one basis file at a time. The workers share an 8 MiB cache
+for complete basis files in traversal order. The sender sends one packed frame
 `[raw_len: u32][wire_len: u32][wire]` (1 B to 9 MiB raw, Zstd-compressed when
-smaller) containing each `copy` file's raw bytes and each `reuse` file's
-`[op_len: u32][ops][digest: 32]` in traversal order.
+smaller) in traversal order. A `copy` entry contains only the raw file bytes.
+A `reuse` entry starts with `0x00` alone for a whole-file digest match,
+`0x01` followed by `[op_len: u32][ops][digest: 32 bytes]` for a block delta,
+or `0x02` followed by the raw file bytes for a missing or mismatched
+whole-hash signature.
 
 The receiver verifies every block reference against the basis signature, checks
 the exact reconstructed byte length and 32-byte end-to-end SHA-256 over the
@@ -1202,9 +1210,12 @@ publication waves—rechecking each existing directory's identity and full
 version before writing—stay pinned through their writes and permission cleanup,
 and close bottom-up as soon as their last operation finishes (on macOS, volume
 `sync_all` barriers run once per batch after all waves complete).
-The sender keeps only directory cursors for the current traversal stack and
-opens at most one source file or transient verification directory at a time. A nonempty
-regular file can be skipped by precise metadata even without read access.
+The sender keeps only directory cursors for the current traversal stack.
+During packed reuse, up to four workers can each open one source file at a
+time. Extra workers on both endpoints use only spare descriptor slots.
+Other reads open at most one source file or transient verification directory
+at a time. A nonempty regular file can be skipped by precise metadata even
+without read access.
 The sender needs a reliable byte count: probe reported zero lengths for EOF
 before offering the file, rejecting non-empty zero-length sources as
 unsupported. For every digest or copy, open without following a replacement
@@ -1275,7 +1286,7 @@ indices of regular files it needs, for example
 Number only regular files in traversal order, starting over at each window.
 All lists must be strictly increasing, disjoint and in range. Omit `reuse`
 when empty; reject non-empty `reuse` if `Okou-Reuse: sha256` was not
-negotiated or for files below 4 KiB. Omitted files are skips. The quick check
+negotiated. Omitted files are skips. The quick check
 skips only when size, whole seconds, and nonzero nanosecond fractions all
 match (assuming accurate timestamps; local version tokens guard against
 concurrent changes on one endpoint only). Matching whole-second stamps
