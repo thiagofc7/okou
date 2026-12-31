@@ -38,6 +38,7 @@ pub(super) const PROTOCOL: &str = "okou-tree/1";
 const MAX_ENTRIES: usize = 256;
 const MAX_WINDOW: usize = 32 * MAX_ENTRIES;
 const MAX_DEPTH: usize = 64;
+const MAX_REUSE_WORKERS: usize = 4;
 
 const MAX_POOL_FDS: usize = 512;
 #[cfg(target_os = "linux")]
@@ -302,7 +303,7 @@ impl ReuseBudget {
         {
             return 1;
         }
-        self.0.min(4).min(item_count)
+        self.0.min(MAX_REUSE_WORKERS).min(item_count)
     }
 }
 
